@@ -1225,59 +1225,138 @@ async def tailor_resume_service(
 # OpenAI model listing — for the frontend dropdown
 # ---------------------------------------------------------------------------
 
-# Chat-capable model ID prefixes we want to surface.
-# Ordered by preference so the frontend dropdown lists best-first.
-_CHAT_MODEL_PREFIXES = (
-    "gpt-5",
-    "gpt-4o",
-    "gpt-4-turbo",
-    "gpt-4",
-    "gpt-3.5-turbo",
+# Non-chat model types to exclude — this is a blocklist, not an allowlist.
+# ANY gpt-* model that doesn't match these tags is treated as chat-capable.
+# New GPT generations (gpt-5, gpt-6, gpt-7 …) are included automatically
+# without any code changes.
+_NON_CHAT_TAGS = (
+    "instruct",
+    "vision",
+    "ft:",          # fine-tuned variants
+    "whisper",
+    "tts",
+    "dall-e",
+    "embed",
+    "davinci",
+    "babbage",
+    "curie",
+    "ada",
+    "search",
+    "similarity",
+    "code-",        # legacy Codex
+    "realtime",     # audio/realtime models
+    "audio",
+    "transcribe",
+    "translate",
 )
 
-# Human-readable labels and cost hints shown in the dropdown.
+# Optional static metadata for well-known models.
+# Used to provide nicer labels, tier badges, and cost notes.
+# Unknown models get auto-generated values — no need to add new entries here
+# as new models are released.
 _MODEL_METADATA: dict[str, dict] = {
-    "gpt-5":                   {"label": "GPT-5",              "tier": "recommended", "note": "Latest flagship model"},
+    # ── GPT-6 ────────────────────────────────────────────────────────────
+    "gpt-6-astra":             {"label": "GPT-6 Astra",        "tier": "flagship",    "note": "Most capable — Critical safety tier"},
+    # ── GPT-5 ────────────────────────────────────────────────────────────
+    "gpt-5":                   {"label": "GPT-5",              "tier": "flagship",    "note": "Latest flagship model"},
+    "gpt-5-mini":              {"label": "GPT-5 Mini",         "tier": "standard",    "note": "Fast & cost-efficient"},
+    # ── GPT-4o ───────────────────────────────────────────────────────────
     "gpt-4o":                  {"label": "GPT-4o",             "tier": "recommended", "note": "Best quality — fast"},
     "gpt-4o-mini":             {"label": "GPT-4o Mini",        "tier": "standard",    "note": "Fast & cost-efficient"},
+    # ── GPT-4 ────────────────────────────────────────────────────────────
     "gpt-4-turbo":             {"label": "GPT-4 Turbo",        "tier": "standard",    "note": "Long-context tasks"},
     "gpt-4-turbo-preview":     {"label": "GPT-4 Turbo Preview","tier": "standard",    "note": "Preview channel"},
     "gpt-4":                   {"label": "GPT-4",              "tier": "standard",    "note": "Stable, reliable"},
+    # ── GPT-3.5 ──────────────────────────────────────────────────────────
     "gpt-3.5-turbo":           {"label": "GPT-3.5 Turbo",      "tier": "budget",      "note": "Fastest — testing only"},
 }
 
 
+def _is_chat_model(model_id: str) -> bool:
+    """
+    Return True if the model ID looks like a chat-capable GPT model.
+
+    Strategy: accept anything that starts with 'gpt-' and does NOT contain
+    a non-chat tag.  This automatically includes every future GPT generation
+    without needing a code change.
+    """
+    if not model_id.startswith("gpt-"):
+        return False
+    return not any(tag in model_id for tag in _NON_CHAT_TAGS)
+
+
+def _generation_rank(model_id: str) -> tuple:
+    """
+    Return a sort key so newer / higher-capability models float to the top.
+
+    Key: (-major_version, -has_no_suffix, model_id)
+      - Higher major version  → smaller negative → sorts first
+      - Base model (no suffix) sorts before variants in the same generation
+    """
+    import re
+    # Extract the leading integer after 'gpt-'  e.g. gpt-6 → 6, gpt-4o → 4
+    match = re.match(r"gpt-(\d+)", model_id)
+    major = int(match.group(1)) if match else 0
+    # Models with no suffix after the version number rank higher
+    is_base = model_id in (f"gpt-{major}", f"gpt-{major}o", f"gpt-{major}-astra")
+    return (-major, 0 if is_base else 1, model_id)
+
+
+def _auto_enrich(model_id: str) -> dict:
+    """
+    Generate a label, tier, and note for a model that isn't in _MODEL_METADATA.
+    Produces human-readable output for any future gpt-N / gpt-N-* model.
+    """
+    import re
+    # Pretty-print: gpt-6-astra → "GPT-6 Astra", gpt-4o-mini → "GPT-4o Mini"
+    label = re.sub(r"^gpt-", "GPT-", model_id)
+    label = re.sub(r"-", " ", label).title()
+
+    # Infer tier from name
+    if any(k in model_id for k in ("mini", "nano", "3.5")):
+        tier = "budget"
+    elif any(k in model_id for k in ("astra", "pro", "ultra", "max")):
+        tier = "flagship"
+    elif "preview" in model_id or "beta" in model_id:
+        tier = "preview"
+    else:
+        tier = "standard"
+
+    return {"label": label, "tier": tier, "note": ""}
+
+
+# Static curated fallback — shown when the OpenAI API is unreachable.
+# Covers all well-known models so the frontend is never left empty.
+_CURATED_FALLBACK = [
+    {
+        "id":    mid,
+        "label": meta["label"],
+        "tier":  meta["tier"],
+        "note":  meta["note"],
+    }
+    for mid, meta in _MODEL_METADATA.items()
+]
+
+
 async def get_ai_models_service(current_admin) -> dict:
     """
-    Fetch all chat-capable OpenAI models and return a curated, sorted list
+    Fetch all chat-capable OpenAI models dynamically and return a sorted list
     for the frontend model-selection dropdown.
 
-    Returns only models whose IDs start with a recognised chat prefix.
-    Each entry includes a human-readable label, a tier badge, and a note
-    so the admin can make an informed selection.
+    Uses a blocklist approach — every gpt-* model that isn't a non-chat type
+    (whisper, tts, dall-e, etc.) is included.  New GPT generations appear
+    automatically without any code changes.
 
-    Falls back gracefully if the OpenAI API is unreachable or the key is
-    missing — returns the hardcoded curated list so the UI is never broken.
+    Falls back to a curated static list if the OpenAI API is unreachable.
     """
     openai_key = settings.OPENAI_API_KEY
-
-    curated_fallback = [
-        {
-            "id":    model_id,
-            "label": meta["label"],
-            "tier":  meta["tier"],
-            "note":  meta["note"],
-        }
-        for model_id, meta in _MODEL_METADATA.items()
-        if not model_id.endswith("-preview")  # keep list clean; preview variants come from live API
-    ]
 
     if not openai_key:
         logger.warning("OPENAI_API_KEY not configured — returning curated model list")
         return success_response(
             status_code=200,
             message="Model list returned from curated defaults (no API key configured)",
-            data={"models": curated_fallback, "source": "curated"},
+            data={"models": _CURATED_FALLBACK, "source": "curated"},
         )
 
     url = "https://api.openai.com/v1/models"
@@ -1292,7 +1371,7 @@ async def get_ai_models_service(current_admin) -> dict:
             return success_response(
                 status_code=200,
                 message="Model list returned from curated defaults",
-                data={"models": curated_fallback, "source": "curated"},
+                data={"models": _CURATED_FALLBACK, "source": "curated"},
             )
 
         all_models = resp.json().get("data", [])
@@ -1302,40 +1381,25 @@ async def get_ai_models_service(current_admin) -> dict:
         return success_response(
             status_code=200,
             message="Model list returned from curated defaults",
-            data={"models": curated_fallback, "source": "curated"},
+            data={"models": _CURATED_FALLBACK, "source": "curated"},
         )
 
-    # ── Filter to chat-capable models only ───────────────────────────────
-    def _prefix_rank(model_id: str) -> int:
-        """Lower rank = higher priority in the dropdown."""
-        for i, prefix in enumerate(_CHAT_MODEL_PREFIXES):
-            if model_id.startswith(prefix):
-                return i
-        return len(_CHAT_MODEL_PREFIXES)
+    # ── Filter to chat-capable GPT models only ────────────────────────────
+    chat_models = [m for m in all_models if _is_chat_model(m["id"])]
 
-    chat_models = [
-        m for m in all_models
-        if any(m["id"].startswith(p) for p in _CHAT_MODEL_PREFIXES)
-        # Exclude fine-tuned, instruct, vision-only, and legacy variants
-        and not any(tag in m["id"] for tag in (
-            "instruct", "vision", "ft:", "davinci", "babbage",
-            "curie", "ada", "whisper", "tts", "dall-e", "embed",
-        ))
-    ]
+    # Sort: newest generation first, base model before variants, then alpha
+    chat_models.sort(key=lambda m: _generation_rank(m["id"]))
 
-    # Sort: by prefix rank first, then alphabetically within the same prefix
-    chat_models.sort(key=lambda m: (_prefix_rank(m["id"]), m["id"]))
-
-    # ── Enrich with metadata ──────────────────────────────────────────────
+    # ── Enrich each model with label / tier / note ────────────────────────
     enriched = []
     for m in chat_models:
         mid = m["id"]
-        meta = _MODEL_METADATA.get(mid, {})
+        meta = _MODEL_METADATA.get(mid) or _auto_enrich(mid)
         enriched.append({
             "id":    mid,
-            "label": meta.get("label", mid),
-            "tier":  meta.get("tier", "standard"),
-            "note":  meta.get("note", ""),
+            "label": meta["label"],
+            "tier":  meta["tier"],
+            "note":  meta["note"],
         })
 
     return success_response(
