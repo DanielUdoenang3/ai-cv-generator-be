@@ -1228,6 +1228,7 @@ async def tailor_resume_service(
 # Chat-capable model ID prefixes we want to surface.
 # Ordered by preference so the frontend dropdown lists best-first.
 _CHAT_MODEL_PREFIXES = (
+    "gpt-5",
     "gpt-4o",
     "gpt-4-turbo",
     "gpt-4",
@@ -1236,6 +1237,7 @@ _CHAT_MODEL_PREFIXES = (
 
 # Human-readable labels and cost hints shown in the dropdown.
 _MODEL_METADATA: dict[str, dict] = {
+    "gpt-5":                   {"label": "GPT-5",              "tier": "recommended", "note": "Latest flagship model"},
     "gpt-4o":                  {"label": "GPT-4o",             "tier": "recommended", "note": "Best quality — fast"},
     "gpt-4o-mini":             {"label": "GPT-4o Mini",        "tier": "standard",    "note": "Fast & cost-efficient"},
     "gpt-4-turbo":             {"label": "GPT-4 Turbo",        "tier": "standard",    "note": "Long-context tasks"},
@@ -1267,6 +1269,7 @@ async def get_ai_models_service(current_admin) -> dict:
             "note":  meta["note"],
         }
         for model_id, meta in _MODEL_METADATA.items()
+        if not model_id.endswith("-preview")  # keep list clean; preview variants come from live API
     ]
 
     if not openai_key:
